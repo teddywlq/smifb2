@@ -297,7 +297,7 @@ static int smi_drm_freeze(struct drm_device *dev)
 	}else if(sdev->specId == SPC_SM768){
 #ifndef NO_AUDIO
 		if(audio_en)
-			 smi_audio_suspend();
+			 smi_audio_suspend(sdev);
 #endif
 		smi_vram_suspend(sdev,32);
 		hw768_suspend(sdev->regsave_768);
@@ -328,7 +328,7 @@ static int smi_drm_thaw(struct drm_device *dev)
 		hw768_resume(sdev->regsave_768);
 #ifndef NO_AUDIO
 		if(audio_en)
-			smi_audio_resume();
+			smi_audio_resume(sdev);
 #endif
 		if(sdev->m_connector & USE_DVI){
 			if (lvds_channel == 1){

@@ -34,45 +34,40 @@
 #include "hw768.h"
 
 
-struct sm768chip *chip_irq_id=NULL;/*chip_irq_id is use for request and free irq*/
 
 #ifndef SMI_SND_USE_MEMCPY_COPY
 #define SMI_SND_USE_MEMCPY_COPY 1
 #endif
+
 static bool smi_audio_capture_enabled(void)
 {
 	return audio_en == SMI_AUDIO_WM8978 ||
 	       audio_en == SMI_AUDIO_UDA1345;
 }
+
 static int SM768_AudioInit(unsigned long wordLength, unsigned long sampleRate)
 {
-	// Set up I2S and GPIO registers to transmit/receive data.
-    iisOpen(wordLength, sampleRate);
-    //Set I2S to DMA 256 DWord from SRAM starting at location 0 of SRAM
-    iisTxDmaSetup(0,SRAM_SECTION_SIZE);
+	iisOpen(wordLength, sampleRate);
+	iisTxDmaSetup(0, SRAM_SECTION_SIZE);
 
-
-	// Init audio codec
-	if (audio_en == SMI_AUDIO_HDMI) {
-		printk("Use HDMI Audio\n");
-	} else if (audio_en == SMI_AUDIO_WM8978) {
-		printk("Use WM8978 Codec\n");
-		if (WM8978_Init())
-		{			
-			printk("Init WM8978 Codec failed\n");
+	if (audio_en == SMI_AUDIO_WM8978) {
+		if (WM8978_Init()) {
 			WM8978_DeInit();
-			
+			goto err_iis;
 		}
 	} else if (audio_en == SMI_AUDIO_UDA1345) {
-		printk("Use UDA1345 Codec\n");
-		if(uda1345_init())
-		 {   
-		   printk("Init UDA1345 Codec failed\n");
-		   uda1345_deinit();
-		 }
+		if (uda1345_init()) {
+			uda1345_deinit();
+			goto err_iis;
+		}
 	}
+	return 0;
 
-    return 0;
+err_iis:
+	iisStop();
+	iisClose();
+	ddk768_enableI2S(0);
+	return -EIO;
 }
 
 
@@ -84,7 +79,6 @@ static int SM768_AudioStart(void)
 
 	
 	if (audio_en == SMI_AUDIO_UDA1345) {
-  
 	    uda1345_setpower(ADCOFF_DACON);
 		uda1345_setmute(NO_MUTE);
 	}
@@ -152,6 +146,7 @@ static u8  VolAuDrvToCodec(u16 audrv)
         map = (0x5f - (codecdb >> 2));
     return map;
 }
+
 static void smi_audio_set_codec_volume(u8 vol)
 {
 	if (audio_en == SMI_AUDIO_WM8978) {
@@ -295,66 +290,77 @@ static struct snd_pcm_hardware snd_falconi2s_capture_hw = {
 
 };
 
+static void smi_audio_hw_stop(struct sm768chip *chip)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->lock, flags);
+	chip->irq_enabled = false;
+	if (chip->hw_initialized) {
+		sb_IRQMask(SB_IRQ_VAL_I2S);
+	}
+	spin_unlock_irqrestore(&chip->lock, flags);
+	if (chip->irq >= 0)
+		synchronize_irq(chip->irq);
+
+	if (chip->hw_initialized) {
+		SM768_AudioStop();
+		SM768_AudioDeinit();
+		chip->hw_initialized = false;
+	}
+}
+
+/* Detach first, then wait for copying and period notification to finish. */
+static void smi_audio_quiesce_stream(struct snd_pcm_substream *substream)
+{
+	struct sm768chip *chip = snd_pcm_substream_chip(substream);
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->lock, flags);
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		chip->play_substream = NULL;
+	else
+		chip->capture_substream = NULL;
+	spin_unlock_irqrestore(&chip->lock, flags);
+	if (chip->irq >= 0)
+		synchronize_irq(chip->irq);
+}
+
   /* open callback */
 static int snd_falconi2s_playback_open(struct snd_pcm_substream *substream)
 {
-	struct sm768chip *chip = snd_pcm_substream_chip(substream);
-	struct snd_pcm_runtime *runtime = substream->runtime;
-	dbg_msg("snd_falconi2s_playback_open\n");
-
-	
-	runtime->hw = snd_falconi2s_playback_hw;
-	/* set the pointer value of substream field in the chip record at 
-	 * open callback to hold the current running substream pointer */
-	chip->play_substream = substream;
-	
+	substream->runtime->hw = snd_falconi2s_playback_hw;
 	return 0;
 }
 
   /* close callback */
 static int snd_falconi2s_playback_close(struct snd_pcm_substream *substream)
 {
-	struct sm768chip *chip = snd_pcm_substream_chip(substream);
-	/* the hardware-specific codes will be here */
-	dbg_msg("snd_falconi2s_playback_close\n");
-	/* reset the pointer value of substream field in the chip record at close callback */
-	chip->play_substream = NULL;			 
+	smi_audio_quiesce_stream(substream);
 	return 0;
-
 }
 
   /* open callback */
 static int snd_falconi2s_capture_open(struct snd_pcm_substream *substream)
 {
-	struct sm768chip *chip = snd_pcm_substream_chip(substream);
-	struct snd_pcm_runtime *runtime = substream->runtime;
-
-	runtime->hw = snd_falconi2s_capture_hw;
-
-	/* set the pointer value of substream field in the chip record at open callback to hold the current running substream pointer */
-	chip->capture_substream = substream;
-
-	
+	substream->runtime->hw = snd_falconi2s_capture_hw;
 	return 0;
 }
 
   /* close callback */
 static int snd_falconi2s_capture_close(struct snd_pcm_substream *substream)
 {
-	struct sm768chip *chip = snd_pcm_substream_chip(substream);
-	/* the hardware-specific codes will be here */
-	/* reset the pointer value of substream field in the chip record at close callback */
-	chip->capture_substream = NULL;
+	smi_audio_quiesce_stream(substream);
 	return 0;
-
 }
 
   /* hw_params callback */
 static int snd_falconi2s_pcm_hw_params(struct snd_pcm_substream *substream,
                                struct snd_pcm_hw_params *hw_params)
 {
+	smi_audio_quiesce_stream(substream);
 	dbg_msg("snd_falconi2s_pcm_hw_params,malloc:%d\n",params_buffer_bytes(hw_params));
-	   
+
 	return snd_pcm_lib_malloc_pages(substream,
                                      params_buffer_bytes(hw_params));
 }
@@ -362,6 +368,7 @@ static int snd_falconi2s_pcm_hw_params(struct snd_pcm_substream *substream,
   /* hw_free callback */
 static int snd_falconi2s_pcm_hw_free(struct snd_pcm_substream *substream)
 {
+	smi_audio_quiesce_stream(substream);
 	dbg_msg("snd_falconi2s_pcm_hw_free\n");
 	return snd_pcm_lib_free_pages(substream);
 }
@@ -369,26 +376,22 @@ static int snd_falconi2s_pcm_hw_free(struct snd_pcm_substream *substream)
   /* prepare callback */
 static int snd_falconi2s_pcm_prepare(struct snd_pcm_substream *substream)
 {
-
-	struct snd_pcm_runtime *runtime __attribute__((unused)) = substream->runtime;
-
 	struct sm768chip *chip = snd_pcm_substream_chip(substream);
-	dbg_msg("snd_falconi2s_pcm_prepare\n");
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	unsigned long flags;
 
-	
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+	smi_audio_quiesce_stream(substream);
+	if (!runtime->dma_area || runtime->dma_bytes < P_PERIOD_BYTE)
+		return -EINVAL;
+	spin_lock_irqsave(&chip->lock, flags);
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		chip->ppointer = 0;
-	else
+		chip->play_substream = substream;
+	} else {
 		chip->cpointer = 0;
-	
-
-	dbg_msg("runtime->rate:%d\n",runtime->rate);
-	dbg_msg("runtime->buffer_size:%ld\n",runtime->buffer_size);
-	dbg_msg("runtime->periods:%d\n",runtime->periods);
-	dbg_msg("runtime->period_size:%ld\n",runtime->period_size);
-	dbg_msg("runtime->frame_bits:%d\n",runtime->frame_bits);
-	dbg_msg("runtime->dma_bytes:%ld\n",runtime->dma_bytes);
-
+		chip->capture_substream = substream;
+	}
+	spin_unlock_irqrestore(&chip->lock, flags);
 	return 0;
 }
 
@@ -462,9 +465,9 @@ snd_falconi2s_pcm_pointer(struct snd_pcm_substream *substream)
 	snd_pcm_uframes_t value = 0;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
-		value = bytes_to_frames(substream->runtime, chip->ppointer);
+		value = bytes_to_frames(substream->runtime, READ_ONCE(chip->ppointer));
 	else
-		value = bytes_to_frames(substream->runtime, chip->cpointer);
+		value = bytes_to_frames(substream->runtime, READ_ONCE(chip->cpointer));
 	
 	return value;
 }
@@ -498,9 +501,11 @@ static struct snd_pcm_ops snd_falconi2s_capture_ops = {
 
 static int snd_falconi2s_free(struct sm768chip *chip)
 {
-	/* will be implemented later... */
-	dbg_msg("snd_falconi2s_free!\n");
-
+	smi_audio_hw_stop(chip);
+	if (chip->irq >= 0)
+		free_irq(chip->irq, chip);
+	chip->card->private_data = NULL;
+	kfree(chip);
 	return 0;
 }
 
@@ -513,15 +518,18 @@ static int snd_falconi2s_dev_free(struct snd_device *device)
 }
 
 
-static int snd_smi_play_copy_data(struct sm768chip *chip,int sramTxSection)
+static struct snd_pcm_substream *snd_smi_play_copy_data(struct sm768chip *chip,int sramTxSection)
 {
 	struct snd_pcm_substream *play_substream;
 	struct snd_pcm_runtime *play_runtime;
+	unsigned char *dma_area;
+	size_t dma_bytes;
+	unsigned long offset;
 
 	play_substream = chip->play_substream;
 
 	if (play_substream == NULL) {
-		memset32((void *)((unsigned long)chip->pvReg + SRAM_OUTPUT_BASE) +
+		memset32(chip->pvReg + SRAM_OUTPUT_BASE +
 			 SRAM_SECTION_SIZE * sramTxSection, 0x00, P_PERIOD_BYTE / 4);
 		return 0;
 	}
@@ -530,71 +538,84 @@ static int snd_smi_play_copy_data(struct sm768chip *chip,int sramTxSection)
 		return 0;
 	play_runtime = play_substream->runtime;
 
-	if (play_runtime->dma_area == NULL) 
-			return 0;
+	/* Keep one buffer-size snapshot for the copy and pointer wrap. */
+	dma_bytes = READ_ONCE(play_runtime->dma_bytes);
+	dma_area = READ_ONCE(play_runtime->dma_area);
+	if (!dma_area || dma_bytes < P_PERIOD_BYTE)
+		return 0;
 
-	if (play_runtime->dma_bytes == 0)
-			return 0;
+	offset = chip->ppointer;
+	if (offset > dma_bytes - P_PERIOD_BYTE)
+		offset = 0;
 
 #if SMI_SND_USE_MEMCPY_COPY
-		memcpy_toio(chip->pvReg + SRAM_OUTPUT_BASE + SRAM_SECTION_SIZE * sramTxSection,
-       		play_runtime->dma_area + chip->ppointer, P_PERIOD_BYTE);
+	memcpy_toio(chip->pvReg + SRAM_OUTPUT_BASE + SRAM_SECTION_SIZE * sramTxSection,
+		    dma_area + offset, P_PERIOD_BYTE);
 #else
-	
-		u32 *src = (u32 *)(play_runtime->dma_area + chip->ppointer);
-		unsigned long dst_offset = SRAM_OUTPUT_BASE + SRAM_SECTION_SIZE * sramTxSection;
-		int i;
-		for (i = 0; i < (P_PERIOD_BYTE / sizeof(u32)); i++)
-			pokeRegisterDWord(dst_offset + i * sizeof(u32), src[i]);
-		
+	u32 *src = (u32 *)(dma_area + offset);
+	unsigned long dst_offset = SRAM_OUTPUT_BASE + SRAM_SECTION_SIZE * sramTxSection;
+	int i;
+
+	for (i = 0; i < (P_PERIOD_BYTE / sizeof(u32)); i++)
+		pokeRegisterDWord(dst_offset + i * sizeof(u32), src[i]);
 #endif
-		chip->ppointer+= P_PERIOD_BYTE;
-	chip->ppointer %= play_runtime->dma_bytes;
-		snd_pcm_period_elapsed(play_substream);
-	return 0;
+	/* offset + one period is at most dma_bytes, so one subtraction wraps. */
+	offset += P_PERIOD_BYTE;
+	if (offset >= dma_bytes)
+		offset -= dma_bytes;
+	chip->ppointer = offset;
+	return play_substream;
 }
 
-static int snd_smi_capture_copy_data(struct sm768chip *chip,int sramTxSection)
+static struct snd_pcm_substream *snd_smi_capture_copy_data(struct sm768chip *chip,int sramTxSection)
 {
 	struct snd_pcm_substream *capture_substream;
 	struct snd_pcm_runtime *capture_runtime;
+	unsigned char *dma_area;
+	size_t dma_bytes;
+	unsigned long offset;
 
 	capture_substream = chip->capture_substream;
 
 	if (capture_substream == NULL) {
-		memset32((void *)((unsigned long)chip->pvReg + SRAM_INPUT_BASE +
+		memset32((chip->pvReg + SRAM_INPUT_BASE +
 			 SRAM_SECTION_SIZE * sramTxSection), 0x00, P_PERIOD_BYTE / 4);
 		return 0;
 	}
-		
+
 	if (!snd_pcm_running(capture_substream))
 		return 0;
 
 	capture_runtime = capture_substream->runtime;
 
-	if (capture_runtime->dma_area == NULL) 
-			return 0;
-
-	if (capture_runtime->dma_bytes == 0)
+	/* Keep one buffer-size snapshot for the copy and pointer wrap. */
+	dma_bytes = READ_ONCE(capture_runtime->dma_bytes);
+	dma_area = READ_ONCE(capture_runtime->dma_area);
+	if (!dma_area || dma_bytes < P_PERIOD_BYTE)
 		return 0;
 
+	offset = chip->cpointer;
+	if (offset > dma_bytes - P_PERIOD_BYTE)
+		offset = 0;
+
 #if SMI_SND_USE_MEMCPY_COPY
-		memcpy_fromio(capture_runtime->dma_area + chip->cpointer,
-		       chip->pvReg + SRAM_INPUT_BASE + SRAM_SECTION_SIZE * sramTxSection,
-		       P_PERIOD_BYTE);
+	memcpy_fromio(dma_area + offset,
+		      chip->pvReg + SRAM_INPUT_BASE + SRAM_SECTION_SIZE * sramTxSection,
+		      P_PERIOD_BYTE);
 #else
-	
-		u32 *dst = (u32 *)(capture_runtime->dma_area + chip->cpointer);
-		unsigned long src_offset = SRAM_INPUT_BASE + SRAM_SECTION_SIZE * sramTxSection;
-		int i;
-		for (i = 0; i < (P_PERIOD_BYTE / sizeof(u32)); i++)
-			dst[i] = peekRegisterDWord(src_offset + i * sizeof(u32));
-	
+	u32 *dst = (u32 *)(dma_area + offset);
+	unsigned long src_offset = SRAM_INPUT_BASE + SRAM_SECTION_SIZE * sramTxSection;
+	int i;
+
+	for (i = 0; i < (P_PERIOD_BYTE / sizeof(u32)); i++)
+		dst[i] = peekRegisterDWord(src_offset + i * sizeof(u32));
 #endif
-		chip->cpointer+= P_PERIOD_BYTE;
-	chip->cpointer %= capture_runtime->dma_bytes;
-		snd_pcm_period_elapsed(capture_substream);
-	return 0;
+	/* offset + one period is at most dma_bytes, so one subtraction wraps. */
+	offset += P_PERIOD_BYTE;
+	if (offset >= dma_bytes)
+		offset -= dma_bytes;
+	chip->cpointer = offset;
+	return capture_substream;
 }
 
 
@@ -604,25 +625,28 @@ static int snd_smi_capture_copy_data(struct sm768chip *chip,int sramTxSection)
 static irqreturn_t snd_smi_interrupt(int irq, void *dev_id)
 {
 	struct sm768chip *chip = dev_id;
-	int sramTxSection;
+	struct snd_pcm_substream *play, *capture = NULL;
+	int section;
 
-	if (chip == NULL)
+	if (!chip)
 		return IRQ_NONE;
-
-	if (!hw768_check_iis_interrupt())
+	spin_lock(&chip->lock);
+	if (!chip->irq_enabled || !hw768_check_iis_interrupt()) {
+		spin_unlock(&chip->lock);
 		return IRQ_NONE;
-
+	}
 	iisClearRawInt();
-
-	/* SRAM is logically divided into 2 portions (1024 byte each).
-	 * Check I2S DMA pointer to find out which portion is active.
-	 */
-	sramTxSection = (iisDmaPointer() >= 255) ? 0 : 1;
-
-	snd_smi_play_copy_data(chip, sramTxSection);
+	section = (iisDmaPointer() >= 255) ? 0 : 1;
+	play = snd_smi_play_copy_data(chip, section);
 	if (smi_audio_capture_enabled())
-	snd_smi_capture_copy_data(chip, sramTxSection);
+		capture = snd_smi_capture_copy_data(chip, section);
+	spin_unlock(&chip->lock);
 
+	/* ALSA calls .pointer/.trigger here: do not hold chip->lock. */
+	if (play)
+		snd_pcm_period_elapsed(play);
+	if (capture)
+		snd_pcm_period_elapsed(capture);
 	return IRQ_HANDLED;
 }
 
@@ -635,6 +659,7 @@ static int snd_falconi2s_create(struct snd_card *card,
                                          struct sm768chip **smichip)
 {
 	int err;
+	unsigned long flags;
 	int sample_rate = 44100;
 	struct pci_dev *pdev;
 	struct smi_device *smi_device = dev->dev_private;
@@ -653,13 +678,17 @@ static int snd_falconi2s_create(struct snd_card *card,
 		return -ENOMEM;
 
 	chip->card = card;
+	chip->sdev = smi_device;
+	chip->irq = -1;
+	spin_lock_init(&chip->lock);
 
 	err = snd_device_new(card, SNDRV_DEV_LOWLEVEL, chip, &ops);
 	if (err < 0) {
-		snd_falconi2s_free(chip);
+		kfree(chip);
 		return err;
 	}
-	
+	card->private_data = chip;
+
 	//map register
 	chip->vidreg_start = smi_device->rmmio_base;
 	chip->vidreg_size = smi_device->rmmio_size;
@@ -667,9 +696,8 @@ static int snd_falconi2s_create(struct snd_card *card,
 
 	chip->pvReg = smi_device->rmmio;
 	dbg_msg("Audio MMIO virtual addr = %p\n",chip->pvReg);
-	
 
-	//map video memory. 
+	//map video memory.
 	chip->vidmem_start = smi_device->vram_base;
 	chip->vidmem_size = 0x200000;   // change the video memory temperarily
 
@@ -679,40 +707,41 @@ static int snd_falconi2s_create(struct snd_card *card,
 	chip->pvMem = smi_device->vram;
 	dbg_msg("Audio video memory virtual addr = %p\n",chip->pvMem);
 
+	dbg_msg("Audio pci irq :%d\n",pdev->irq);
 
-	chip->irq = pdev->irq;
-
-	dbg_msg("Audio pci irq :%d\n",chip->irq);
-	
 	if (ddk768_getCrystalType())
 		sample_rate = 48000;
 	else
 		sample_rate = 44100;
 
-	if(SM768_AudioInit(SAMPLE_BITS, sample_rate)) {
+	sb_IRQMask(SB_IRQ_VAL_I2S);
+	err = SM768_AudioInit(SAMPLE_BITS, sample_rate);
+	if (err) {
 		dev_err(&pdev->dev, "Audio init failed!\n");
-		snd_falconi2s_free(chip);
-		return -1;
+
+		return err;
 	}
+	chip->hw_initialized = true;
 	SM768_AudioStart();
 
 	//clear SRAM
-	memset32((void *)((unsigned long)chip->pvReg + SRAM_OUTPUT_BASE), 0, SRAM_TOTAL_SIZE/4);
-	
-	chip_irq_id=chip;/*Record chip_irq_id which will use in free_irq*/
-	dbg_msg("chip_irq_id=%p\n", chip_irq_id);
+	memset32(chip->pvReg + SRAM_OUTPUT_BASE, 0, SRAM_TOTAL_SIZE/4);
 
 	iisClearRawInt();//clear int
 
 	//Setup ISR. The ISR will move more data from DDR to SRAM.
-	
+
 	if (request_irq(pdev->irq, snd_smi_interrupt, IRQF_SHARED,
-		KBUILD_MODNAME, chip_irq_id)) {
+		KBUILD_MODNAME, chip)) {
 		dev_err(&pdev->dev, "unable to grab IRQ %d\n", pdev->irq);
-		snd_falconi2s_free(chip);
+
 		return -EBUSY;
 	}
-	sb_IRQUnmask(SB_IRQ_VAL_I2S); 
+	chip->irq = pdev->irq;
+	spin_lock_irqsave(&chip->lock, flags);
+	chip->irq_enabled = true;
+	sb_IRQUnmask(SB_IRQ_VAL_I2S);
+	spin_unlock_irqrestore(&chip->lock, flags);
 
 #if LINUX_VERSION_CODE <= KERNEL_VERSION(3,18,0)
 	snd_card_set_dev(card, &pdev->dev);
@@ -734,42 +763,34 @@ int smi_audio_init(struct drm_device *dev)
 	struct snd_card *card;
 	struct sm768chip *chip;
 
-
 	pdev = to_pci_dev(dev->dev);
+	sdev->card = NULL;
 
-	
-	err = snd_card_new(&pdev->dev, SNDRV_DEFAULT_IDX1, SNDRV_DEFAULT_STR1, THIS_MODULE, 0, &card); 
+	err = snd_card_new(&pdev->dev, SNDRV_DEFAULT_IDX1, SNDRV_DEFAULT_STR1, THIS_MODULE, 0, &card);
 
-
-	
 	if (err < 0)
 		return err;
 
 	err = snd_falconi2s_create(card, dev, &chip);
-	if (err < 0) {
-		snd_card_free(card);
-      		return err;
-	}
+	if (err < 0)
+		goto err_card;
 
 	strcpy(card->driver, "smi-audio");
 	strcpy(card->shortname, "smi-audio");
 	strcpy(card->longname, "SiliconMotion Audio");
 
 	err = snd_pcm_new(card, "smiaudio_pcm", 0, 1, capture_count, &pcm);
-	if (err < 0) {
-		snd_card_free(card);
-		return err;
-	}
+	if (err < 0)
+		goto err_card;
 	pcm->private_data = chip;
 
-      
 	/* set operators */
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK,
                           &snd_falconi2s_playback_ops);
 	if (capture_count)
-	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE,
-                          &snd_falconi2s_capture_ops);
-	  
+		snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE,
+				&snd_falconi2s_capture_ops);
+
 	snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 5, 0)
 					      &pdev->dev,
@@ -779,69 +800,75 @@ int smi_audio_init(struct drm_device *dev)
 						P_PERIOD_BYTE*P_PERIOD_MIN, P_PERIOD_BYTE*P_PERIOD_MAX);
 
 	strcpy(card->mixername, "SiliconMotion Audio Mixer Control");
-	
+
 	for (idx = 0; idx < (capture_count ? ARRAY_SIZE(falconi2s_vol) : 1); idx++) {
 		if ((err = snd_ctl_add(card,snd_ctl_new1(&falconi2s_vol[idx], chip))) < 0)
-		{
-			return err;
-		}
+
+			goto err_card;
 	}
 
-	
 	err = snd_card_register(card);
-	if (err < 0) {
-		snd_card_free(card);
-		return err;
-	}
+	if (err < 0)
+		goto err_card;
 
 	sdev->card = card;
-
 	return 0;
 
+err_card:
+	snd_card_free(card);
+	return err;
 }
 
 void smi_audio_remove(struct drm_device *dev)
 {
-	struct pci_dev *pdev;
 	struct smi_device *sdev = dev->dev_private;
 	struct snd_card *card = sdev->card;
 
-
-	pdev = to_pci_dev(dev->dev);
-	
-	dbg_msg("perpare to free irq, pci irq:%u, chip_irq_id=0x%p\n", pdev->irq, chip_irq_id);
-	if(pdev->irq){				
-		free_irq(pdev->irq, chip_irq_id);
-		dbg_msg("free irq\n");
-	}
-	SM768_AudioStop();
-	SM768_AudioDeinit();
-
+	if (!card)
+		return;
+	snd_card_disconnect(card);
+	smi_audio_hw_stop(card->private_data);
+	sdev->card = NULL;
 	snd_card_free(card);
-
 }
 
-void smi_audio_resume()
+void smi_audio_resume(struct smi_device *sdev)
 {
+	struct sm768chip *chip;
+	unsigned long flags;
+	int err;
 
 	int sample_rate = 44100;
-	
+
 	if (ddk768_getCrystalType())
 			sample_rate = 48000;
 		else
 			sample_rate = 44100;
-	
-	SM768_AudioInit(SAMPLE_BITS, sample_rate);
+
+	if (!sdev->card)
+		return;
+	chip = sdev->card->private_data;
+	if (chip->hw_initialized)
+		return;
+	err = SM768_AudioInit(SAMPLE_BITS, sample_rate);
+	if (err) {
+		dev_warn(sdev->dev->dev, "Audio resume failed: %d\n", err);
+		return;
+	}
+	chip->hw_initialized = true;
 	SM768_AudioStart();
 
+	spin_lock_irqsave(&chip->lock, flags);
+	chip->irq_enabled = true;
 	sb_IRQUnmask(SB_IRQ_VAL_I2S);
+	spin_unlock_irqrestore(&chip->lock, flags);
 }
 
 
-void smi_audio_suspend()
+void smi_audio_suspend(struct smi_device *sdev)
 {
-	SM768_AudioStop();
-	SM768_AudioDeinit();
+	if (sdev->card)
+		smi_audio_hw_stop(sdev->card->private_data);
 }
 
 

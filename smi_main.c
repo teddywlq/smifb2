@@ -474,18 +474,16 @@ void smi_driver_unload(struct drm_device *dev)
 	if (cdev == NULL)
 		return;
 
+#ifndef NO_AUDIO
+	if (cdev->specId == SPC_SM768)
+		smi_audio_remove(dev);
+#endif
 	smi_modeset_fini(cdev);
 	smi_mm_fini(cdev);
 	smi_device_fini(cdev);
 
-
-
 	if(cdev->specId == SPC_SM768)
 	{
-#ifndef NO_AUDIO
-		if(audio_en)
-			smi_audio_remove(dev);
-#endif
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 14, 0)
 #ifndef RHEL_MAJOR
 		smi_pwm_remove(dev);
