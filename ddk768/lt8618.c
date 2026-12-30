@@ -1492,7 +1492,7 @@ static int LT8618SX_Task(unsigned long width, unsigned long height)
 			//LT8618SX_test_clk();//only for debug
 			LT8618SX_Video_Check(width, height);
 			smi_lt8618Msg("Video_Format = 0x%x\n",Video_Format);
-			if((Video_Format == video_none))
+			if (Video_Format == video_none)
           {
 			vid_chk_flag=1;
             LT8618SX_HDMI_Out_Enable(0);
