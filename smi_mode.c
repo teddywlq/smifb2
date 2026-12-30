@@ -35,52 +35,14 @@
 
 #define MAX_COLOR_LUT_ENTRIES 256
 
-int smi_calc_hdmi_ctrl(int m_connector)
-{
-		int smi_ctrl = 0;
-
-		if(m_connector==USE_DVI_HDMI) // //vga is empty, dvi is occupied , HDMI use ctrl 1;
-			smi_ctrl = 1;
-		else
-			smi_ctrl = 0;
-			
-		return smi_ctrl;
-
-}
-
 static int smi_crtc_gamma_set(struct drm_crtc *crtc, u16 *r, u16 *g,
 				u16 *b, uint32_t size,
 				struct drm_modeset_acquire_ctx *ctx)
 {
 	
 	struct smi_crtc *smi_crtc = to_smi_crtc(crtc); 
-	int i , max_index = 2, ctrl_index, dst_ctrl;
+	int i, dst_ctrl = drm_crtc_index(crtc);
 	struct smi_device *sdev = crtc->dev->dev_private;
-
-	ctrl_index = 0;
-	dst_ctrl = 0;
-
-
-	if(sdev->specId == SPC_SM768)
-		max_index = MAX_ENCODER;
-
-		
-	for(i = 0;i < max_index; i++)
-	{
-		if(crtc == sdev->smi_enc_tab[i]->crtc)
-		{
-			ctrl_index = i;
-			break;
-		}
-	}
-	
-	dst_ctrl = (ctrl_index == CHANNEL1_CTRL)?CHANNEL1_CTRL:CHANNEL0_CTRL;
-
-	if(ctrl_index > CHANNEL1_CTRL)
-	{
-		dst_ctrl= smi_calc_hdmi_ctrl(sdev->m_connector);
-	}
-
 
 	for (i = 0; i < crtc->gamma_size; i++)
 	{
@@ -91,10 +53,10 @@ static int smi_crtc_gamma_set(struct drm_crtc *crtc, u16 *r, u16 *g,
 
 
 	if (sdev->specId == SPC_SM768) {
-		if(sdev->m_connector & USE_DVI)
-			hw768_setgamma(dst_ctrl, true , lvds_channel);
-		else
-			hw768_setgamma(dst_ctrl, true , 0);
+		int lvds = crtc->state && (crtc->state->encoder_mask &
+			   drm_encoder_mask(sdev->smi_enc_tab[0])) ? lvds_channel : 0;
+
+		hw768_setgamma(dst_ctrl, true, lvds);
 		hw768_load_lut(dst_ctrl, crtc->gamma_size, smi_crtc->lut_r, smi_crtc->lut_g, smi_crtc->lut_b);
 	
 	}else if(sdev->specId == SPC_SM750) {
@@ -186,27 +148,18 @@ static void smi_crtc_mode_set_nofb(struct drm_crtc *crtc)
 
 	}
 	else {
-		int i, ctrl_index, dst_ctrl;
-		ctrl_index = 0;
-		dst_ctrl = 0;
-		for(i = 0;i < MAX_ENCODER; i++)
-		{
-			if(crtc == sdev->smi_enc_tab[i]->crtc)
-			{
-				ctrl_index = i;
-				break;
-			}
-		}
+		int dst_ctrl = drm_crtc_index(crtc);
+		int ctrl_index;
 
-		dst_ctrl = (ctrl_index == CHANNEL1_CTRL)?CHANNEL1_CTRL:CHANNEL0_CTRL;
-		
-		if(ctrl_index > CHANNEL1_CTRL)
-		{
-			dst_ctrl=smi_calc_hdmi_ctrl(sdev->m_connector);
-			dbg_msg("hdmi use channel %d\n",dst_ctrl);
-	
+		/* CRTC n drives DC n. The encoder identifies the output, not the DC. */
+		for (ctrl_index = 0; ctrl_index < MAX_ENCODER; ctrl_index++) {
+			if (crtc->state->encoder_mask &
+			    drm_encoder_mask(sdev->smi_enc_tab[ctrl_index]))
+				break;
 		}
-		
+		if (WARN_ON(ctrl_index == MAX_ENCODER))
+			LEAVE();
+
 		logicalMode.baseAddress = 0;
 		logicalMode.x = mode->hdisplay;
 		logicalMode.y = mode->vdisplay;
@@ -239,7 +192,8 @@ static void smi_crtc_mode_set_nofb(struct drm_crtc *crtc)
 			logicalMode.valid_edid = false;
 		}
 
-		if(lcd_scale && (dst_ctrl == 0) && (mode->hdisplay != fixed_width) && (mode->vdisplay != fixed_height) ){
+		if (lcd_scale && ctrl_index == 0 && mode->hdisplay != fixed_width &&
+		    mode->vdisplay != fixed_height) {
 			need_to_scale = 1;
 		}
 		
@@ -250,8 +204,7 @@ static void smi_crtc_mode_set_nofb(struct drm_crtc *crtc)
 		 }
 		
 		hw768_setMode(&logicalMode, *mode);
-		DisableDoublePixel(0);
-		DisableDoublePixel(1);
+		DisableDoublePixel(dst_ctrl);
 
 		if(need_to_scale)
 		{
@@ -291,20 +244,25 @@ static void smi_crtc_mode_set_nofb(struct drm_crtc *crtc)
 		else
 			hw768_SetPixelClockFormat(dst_ctrl,0);
 #endif
-		if((sdev->m_connector & USE_HDMI)&&(ctrl_index > CHANNEL1_CTRL))
-		{
-			int ret = 0;
-			printk("Starting init SM768 HDMI! Use Channel [%d]\n", dst_ctrl);
-			if(dst_ctrl == 0)
-				hw768_SetPixelClockFormat(dst_ctrl,0);
-			ret=hw768_set_hdmi_mode(&logicalMode, *mode, sdev->is_hdmi);
-			if (ret != 0)
-			{
-				printk("HDMI Mode not supported!\n");
+		if (ctrl_index == 2) {
+			int ret;
+
+			mutex_lock(&sdev->hdmi_lock);
+			if (sdev->hdmi_blocked) {
+				mutex_unlock(&sdev->hdmi_lock);
+				LEAVE();
 			}
+			printk("Starting init SM768 HDMI! Use Channel [%d]\n", dst_ctrl);
+			if (dst_ctrl == 0)
+				hw768_SetPixelClockFormat(dst_ctrl, 0);
+			ret = hw768_set_hdmi_mode(&logicalMode, *mode,
+						       sdev->is_hdmi);
+			mutex_unlock(&sdev->hdmi_lock);
+			if (ret)
+				DRM_ERROR("HDMI Mode not supported!\n");
 		}
 		
-		if((sdev->m_connector & USE_DVI) && dst_ctrl == 0){  //LVDS and TTL always use CH0
+		if (ctrl_index == 0) { /* LVDS and TTL use DC0. */
 			if(lvds_channel == 1){
 				printk("Use Single Channel LVDS\n");
 				hw768_enable_lvds(1);
@@ -367,8 +325,9 @@ static void smi_crtc_atomic_enable(struct drm_crtc *crtc,
 		struct drm_crtc_state *old_state)
 #endif
 {
-	ENTER();
 	struct smi_device *sdev = crtc->dev->dev_private;
+
+	ENTER();
 
 	/*
 	 * Atomic helpers track whether a CRTC may generate vblank.  Keep that
@@ -383,25 +342,9 @@ static void smi_crtc_atomic_enable(struct drm_crtc *crtc,
 	if(!crtc->state || !crtc->state->mode_changed)
 		LEAVE();
 	
-	if (sdev->specId == SPC_SM768 && sdev->m_connector & USE_HDMI){
-		int i, ctrl_index, dst_ctrl;
-		ctrl_index = 0;
-		dst_ctrl = 0;
-		
-		for(i = 0;i < MAX_ENCODER; i++)
-		{
-			if(crtc == sdev->smi_enc_tab[i]->crtc)
-			{
-				ctrl_index = i;
-				break;
-			}
-		}
-
-		if(sdev->smi_enc_tab[ctrl_index]->encoder_type == DRM_MODE_ENCODER_TMDS){
-			dst_ctrl = get_hdmi_channel();
-			ddk768_setVclkSscg(dst_ctrl, 1, sscg_type);
-		}
-	}
+	if (sdev->specId == SPC_SM768 && !READ_ONCE(sdev->hdmi_blocked) &&
+	    (crtc->state->encoder_mask & drm_encoder_mask(sdev->smi_enc_tab[2])))
+		ddk768_setVclkSscg(drm_crtc_index(crtc), 1, sscg_type);
 
 	LEAVE();
 }
@@ -427,7 +370,11 @@ static int smi_enable_vblank(struct drm_crtc *crtc)
 	if (sdev->specId == SPC_SM750) {
 		hw750_en_dis_interrupt(1);
 	} else if (sdev->specId == SPC_SM768) {
-		hw768_en_dis_interrupt(1);
+		int pipe = drm_crtc_index(crtc);
+
+		hw768_en_dis_interrupt(0, pipe);
+		hw768_clear_vsync_interrupt(pipe);
+		return hw768_en_dis_interrupt(1, pipe);
 	}
 	return 0;
 }
@@ -439,7 +386,7 @@ static void smi_disable_vblank(struct drm_crtc *crtc)
 	if (sdev->specId == SPC_SM750) {
 		hw750_en_dis_interrupt(0);
 	} else if (sdev->specId == SPC_SM768) {
-		hw768_en_dis_interrupt(0);
+		hw768_en_dis_interrupt(0, drm_crtc_index(crtc));
 	}
 }
 #endif
@@ -547,6 +494,26 @@ static void smi_encoder_mode_set(struct drm_encoder *encoder,
 {
 }
 
+static bool smi768_hdmi_output(struct smi_device *sdev, bool enable)
+{
+	bool allowed;
+
+	mutex_lock(&sdev->hdmi_lock);
+	allowed = !sdev->hdmi_blocked;
+	if (!enable || allowed) {
+		sdev->hdmi_active = enable;
+		sdev->hdmi_muted = false;
+	}
+	if (allowed) {
+		if (enable)
+			HDMI_Enable_Output();
+		else
+			HDMI_Disable_Output();
+	}
+	mutex_unlock(&sdev->hdmi_lock);
+	return allowed;
+}
+
 static void smi_encoder_dpms(struct drm_encoder *encoder, int mode)
 {
 	int index =0;
@@ -575,44 +542,13 @@ static void smi_encoder_dpms(struct drm_encoder *encoder, int mode)
 		}
 	}else if(sdev->specId == SPC_SM768)
 	{
-
-		if(encoder->encoder_type  == DRM_MODE_ENCODER_LVDS) 
-		{
-			if(sdev->m_connector == USE_VGA_HDMI||sdev->m_connector==USE_HDMI)
-			{
-				dbg_msg("DVI connector off\n");
+		if (encoder->encoder_type == DRM_MODE_ENCODER_TMDS) {
+			/* During disable the encoder may already be detached. */
+			index = hw768_get_hdmi_ctrl();
+			if (!smi768_hdmi_output(sdev, mode != DRM_MODE_DPMS_OFF))
 				LEAVE();
-			}
-			dbg_msg("DVI connector: index=%d\n",index);
-	
 		}
-		else if(encoder->encoder_type  == DRM_MODE_ENCODER_DAC)
-		{
-			if(sdev->m_connector == USE_DVI_HDMI)
-			{
-				dbg_msg("VGA connector off\n");
-				LEAVE();
-			}
-			dbg_msg("VGA connector: index=%d\n",index);
-		}
-		else if(encoder->encoder_type  == DRM_MODE_ENCODER_TMDS)
-		{	
-			if (mode == DRM_MODE_DPMS_OFF)	
-				HDMI_Disable_Output();
-			else
-				HDMI_Enable_Output();
-			if(sdev->m_connector == USE_DVI_HDMI){
-				index = CHANNEL1_CTRL;
-			 	dbg_msg("HDMI connector: index=%d\n",index);
-			}
-			else if(sdev->m_connector == USE_VGA_HDMI || sdev->m_connector == USE_HDMI){
-				index = CHANNEL0_CTRL;
-			 	dbg_msg("HDMI connector: index=%d\n",index);
-			}else{
-				dbg_msg("HDMI connector not set dpms\n");
-				LEAVE();
-			}
-		}
+		dbg_msg("SM768 DPMS: DC%d mode=%d\n", index, mode);
 		
 		if (mode == DRM_MODE_DPMS_OFF){
 			setDisplayDPMS(index, DISP_DPMS_OFF);
@@ -622,10 +558,13 @@ static void smi_encoder_dpms(struct drm_encoder *encoder, int mode)
 			ddk768_swPanelPowerSequence(index, 1, 4);
 		}
 		
-		if(lvds_channel == 2 && (sdev->m_connector & USE_DVI) )
-			EnableDoublePixel(0);
-		else
-			DisableDoublePixel(0);
+		if (index == CHANNEL0_CTRL) {
+			if (lvds_channel == 2 &&
+			    encoder->encoder_type == DRM_MODE_ENCODER_LVDS)
+				EnableDoublePixel(0);
+			else
+				DisableDoublePixel(0);
+		}
 
 	}
 	
@@ -651,7 +590,25 @@ static void smi_encoder_destroy(struct drm_encoder *encoder)
 	kfree(smi_encoder);
 }
 
+static int smi_encoder_atomic_check(struct drm_encoder *encoder,
+				    struct drm_crtc_state *crtc_state,
+				    struct drm_connector_state *conn_state)
+{
+	struct smi_device *sdev = encoder->dev->dev_private;
+
+	if (sdev->specId != SPC_SM768)
+		return 0;
+	/* A DC cannot drive a clone of its fixed port and the native HDMI. */
+	if (crtc_state->encoder_mask != drm_encoder_mask(encoder))
+		return -EINVAL;
+	if (crtc_state->active && encoder->encoder_type == DRM_MODE_ENCODER_TMDS &&
+	    READ_ONCE(sdev->hdmi_blocked))
+		return -EINVAL;
+	return 0;
+}
+
 static const struct drm_encoder_helper_funcs smi_encoder_helper_funcs = {
+	.atomic_check = smi_encoder_atomic_check,
 	.dpms = smi_encoder_dpms,
 	.mode_set = smi_encoder_mode_set,
 	.prepare = smi_encoder_prepare,
@@ -674,7 +631,8 @@ static struct drm_encoder *smi_encoder_init(struct drm_device *dev, int index)
 		return NULL;
 
 	encoder = &smi_encoder->base;
-	encoder->possible_crtcs = (1 << index);
+	/* DVI/LVDS -> CRTC0, VGA -> CRTC1, native HDMI -> either. */
+	encoder->possible_crtcs = index == 2 ? 0x3 : (1U << index);
 
 	switch (index)
 	{
@@ -688,7 +646,6 @@ static struct drm_encoder *smi_encoder_init(struct drm_device *dev, int index)
 			break;
 		case 2:
 			//HDMI
-            encoder->possible_crtcs = 0x3;
 			drm_encoder_init(dev, encoder, &smi_encoder_encoder_funcs, DRM_MODE_ENCODER_TMDS, NULL);
 			break;
 		default:
@@ -941,6 +898,87 @@ struct drm_encoder *smi_connector_best_encoder(struct drm_connector *connector)
 #endif
 
 
+/* HDMI must see the same two fixed ports even when it is probed first. */
+static bool smi768_fixed_connected(struct smi_device *sdev, int port)
+{
+	struct drm_connector *conn = sdev->smi_conn_tab[port == USE_VGA ? 1 : 0];
+
+	if (port == USE_DVI && lvds_channel)
+		return true;
+	if (force_connect)
+		return force_connect & port;
+	return conn && drm_probe_ddc(&to_smi_connector(conn)->adapter);
+}
+
+/* One poll can start at any connector. Never infer the active DC from it. */
+static enum drm_connector_status smi768_detect(struct drm_connector *connector)
+{
+	struct smi_device *sdev = connector->dev->dev_private;
+	int fixed, hdmi;
+	bool blocked;
+	int port;
+
+	switch (connector->connector_type) {
+	case DRM_MODE_CONNECTOR_DVII:
+		port = USE_DVI;
+		break;
+	case DRM_MODE_CONNECTOR_VGA:
+		port = USE_VGA;
+		break;
+	case DRM_MODE_CONNECTOR_HDMIA:
+		port = USE_HDMI;
+		break;
+	default:
+		return connector_status_unknown;
+	}
+
+	mutex_lock(&sdev->hdmi_lock);
+	fixed = sdev->m_connector & USE_DVI_VGA;
+	hdmi = sdev->m_connector & USE_HDMI;
+	if (port == USE_HDMI) {
+		fixed = smi768_fixed_connected(sdev, USE_DVI) ? USE_DVI : 0;
+		if (smi768_fixed_connected(sdev, USE_VGA))
+			fixed |= USE_VGA;
+	} else if (smi768_fixed_connected(sdev, port)) {
+		/* A cable swap can leave a stale bit for the opposite port. */
+		if (!(fixed & port)) {
+			int other = port == USE_DVI ? USE_VGA : USE_DVI;
+
+			fixed = port;
+			if (smi768_fixed_connected(sdev, other))
+				fixed |= other;
+		}
+	} else {
+		fixed &= ~port;
+	}
+
+	blocked = fixed == USE_DVI_VGA;
+	if (blocked)
+		hdmi = 0;
+	else if (port == USE_HDMI) {
+		if (force_connect)
+			hdmi = force_connect & USE_HDMI;
+		else
+			hdmi = (drm_probe_ddc(&to_smi_connector(connector)->adapter) ||
+				HDMI_connector_detect()) ? USE_HDMI : 0;
+	}
+
+	/* Serialize with modeset and gate only the transmitter on the edge. */
+	if (blocked && !sdev->hdmi_blocked) {
+		HDMI_Disable_Output();
+		sdev->hdmi_muted = sdev->hdmi_active;
+	} else if (port == USE_HDMI && hdmi && sdev->hdmi_muted) {
+		/* A short plug can go away before DRM ever detaches HDMI. */
+		HDMI_Enable_Output();
+		sdev->hdmi_muted = false;
+	}
+	WRITE_ONCE(sdev->hdmi_blocked, blocked);
+	sdev->m_connector = fixed | hdmi;
+	mutex_unlock(&sdev->hdmi_lock);
+	return ((fixed | hdmi) & port) ? connector_status_connected :
+					connector_status_disconnected;
+}
+
 static enum drm_connector_status smi_connector_detect(struct drm_connector
 														  *connector,
 													  bool force)
@@ -1023,106 +1061,7 @@ static enum drm_connector_status smi_connector_detect(struct drm_connector
 		else
 			return connector_status_unknown;
 	}
-	else  //SM768 Part
-	{
-		if(connector->connector_type == DRM_MODE_CONNECTOR_DVII)
-		{
-			if ((force_connect & USE_DVI) || (lvds_channel)){
-				sdev->m_connector = sdev->m_connector | USE_DVI;
-				return connector_status_connected;
-			}else if(force_connect){
-					sdev->m_connector = sdev->m_connector & (~USE_DVI);
-					return connector_status_disconnected;
-			}
-			
-				ret = drm_probe_ddc(&smi_connector->adapter);
-
-			if (ret)
-			{
-				dbg_msg("detect DVI connected(GPIO30,31)\n");
-				sdev->m_connector =sdev->m_connector |USE_DVI;
-				return connector_status_connected;
-			}
-			else
-			{
-				dbg_msg("detect DVI DO NOT connected. \n");
-				sdev->m_connector =sdev->m_connector & (~USE_DVI);
-				return connector_status_disconnected;
-			}
-				 
-		}
-		else if (connector->connector_type == DRM_MODE_CONNECTOR_VGA)
-		{
-			if (force_connect & USE_VGA){
-				sdev->m_connector = sdev->m_connector | USE_VGA;
-				return connector_status_connected;
-			}else if(force_connect){
-					sdev->m_connector = sdev->m_connector & (~USE_VGA);
-					return connector_status_disconnected;
-			}
-			
-				ret = drm_probe_ddc(&smi_connector->adapter);	
-
-			if (ret)
-			{
-				dbg_msg("detect CRT connected(GPIO 6, 7)\n");
-				sdev->m_connector = sdev->m_connector|USE_VGA;
-				return connector_status_connected;
-			}
-			else
-			{
-				dbg_msg("detect CRT DO NOT connected. \n");
-				sdev->m_connector = sdev->m_connector&(~USE_VGA);
-				return connector_status_disconnected;
-			}
-
-		}
-		else if (connector->connector_type == DRM_MODE_CONNECTOR_HDMIA)
-		{
-
-			if ((sdev->m_connector == USE_DVI_VGA) || (sdev->m_connector == USE_ALL))
-			{
-				HDMI_Disable_Output();
-				dbg_msg("set HDMI connector_status_disconnected because of VGA+DVI\n");
-				sdev->m_connector = sdev->m_connector&(~USE_HDMI);
-				return connector_status_disconnected;  //If VGA and DVI are both connected, disable HDMI
-			}
-
-			if (force_connect & USE_HDMI){
-				sdev->m_connector = sdev->m_connector | USE_HDMI;
-				return connector_status_connected;
-			}else if(force_connect){
-					sdev->m_connector = sdev->m_connector & (~USE_HDMI);
-					return connector_status_disconnected;
-			}
-
-#if 0//ndef AUDIO_EN
-			if (hdmi_hotplug_detect())
-#else
-			if (drm_probe_ddc(&smi_connector->adapter))
-#endif
-			{
-				dbg_msg("detect HDMI connected(GPIO 8,9) \n");
-				sdev->m_connector = sdev->m_connector|USE_HDMI;
-				return connector_status_connected; 
-			}
-			else if(HDMI_connector_detect())
-			{
-			    dbg_msg("detect HDMI connected(HPG pull high) \n");
-				sdev->m_connector = sdev->m_connector|USE_HDMI;
-				return connector_status_connected; 
-			}
-			else
-			{
-				dbg_msg("detect HDMI DO NOT connected. \n");
-				sdev->m_connector = sdev->m_connector&(~USE_HDMI);
-				return connector_status_disconnected;
-			}
-		
-		}
-		else
-			return connector_status_unknown;
-	}
+	return smi768_detect(connector);
 }
 
 static void smi_connector_destroy(struct drm_connector *connector)
@@ -1240,6 +1179,8 @@ int smi_modeset_init(struct smi_device *cdev)
 	struct drm_connector *connector;
 	struct smi_crtc *smi_crtc;
 	
+	mutex_init(&cdev->hdmi_lock);
+
 	if(!lvds_channel)
 		lcd_scale = 0;
 
@@ -1283,6 +1224,8 @@ int smi_modeset_init(struct smi_device *cdev)
 	for(index = 0; index < MAX_CRTC ; index ++)
 	{
 		smi_crtc = smi_crtc_init(cdev->dev, index);
+		if (!smi_crtc)
+			return -ENOMEM;
 		smi_crtc->crtc_index = index;
 	}
 	

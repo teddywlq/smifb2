@@ -459,12 +459,8 @@ static void smi_irq_preinstall(struct drm_device *dev)
 		hw750_clear_vsync_interrupt(CHANNEL0_CTRL);
 		hw750_clear_vsync_interrupt(CHANNEL1_CTRL);
 	} else if (sdev->specId == SPC_SM768) {
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 5, 0)
 		hw768_en_dis_interrupt(0, CHANNEL0_CTRL);
 		hw768_en_dis_interrupt(0, CHANNEL1_CTRL);
-#else
-		hw768_en_dis_interrupt(0);
-#endif
 		hw768_clear_vsync_interrupt(CHANNEL0_CTRL);
 		hw768_clear_vsync_interrupt(CHANNEL1_CTRL);
 	}

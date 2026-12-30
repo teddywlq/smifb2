@@ -8,6 +8,7 @@
 
 #include "smi_ver.h"
 
+#include <linux/mutex.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_fb_helper.h>
@@ -133,6 +134,10 @@ struct smi_device {
 	int specId;
 	
 	int m_connector;  //bit 0: DVI, bit 1: VGA, bit 2: HDMI.
+	struct mutex hdmi_lock;
+	bool hdmi_blocked; /* SM768: both fixed outputs are connected. */
+	bool hdmi_active;  /* HDMI enabled by DRM, possibly muted by priority. */
+	bool hdmi_muted;   /* Restore only if DRM has not disabled HDMI. */
 
 	struct drm_encoder *smi_enc_tab[MAX_ENCODER];
 	struct drm_connector *smi_conn_tab[MAX_ENCODER];
@@ -209,7 +214,6 @@ int smi_handle_damage(struct drm_framebuffer *fb, struct drm_clip_rect clip);
 /* smi_mode.c */
 int smi_modeset_init(struct smi_device *cdev);
 void smi_modeset_fini(struct smi_device *cdev);
-int smi_calc_hdmi_ctrl(int m_connector);
 
 #define to_smi_crtc(x) container_of(x, struct smi_crtc, base)
 #define to_smi_encoder(x) container_of(x, struct smi_encoder, base)

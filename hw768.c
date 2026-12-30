@@ -266,13 +266,13 @@ int hw768_set_hdmi_mode(logicalMode_t *pLogicalMode, struct drm_display_mode mod
 	ret = HDMI_Set_Mode(pLogicalMode,&modeParam,isHDMI);
 	return ret;
 }
-bool get_hdmi_channel()
+
+/* HDMI may use either DC. Read the live mux even after encoder detach. */
+disp_control_t hw768_get_hdmi_ctrl(void)
 {
-	return peekRegisterDWord(DISPLAY_CTRL) & (1 << 18);
+	return FIELD_VAL_GET(peekRegisterDWord(DISPLAY_CTRL), DISPLAY_CTRL, HDMI_SELECT);
 }
 
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 5, 0)
 int hw768_en_dis_interrupt(int status, int pipe)
 {
 	unsigned long mask;
@@ -299,23 +299,6 @@ int hw768_en_dis_interrupt(int status, int pipe)
 	pokeRegisterDWord(INT_MASK, mask);
 	return 0;
 }
-#else
-int hw768_en_dis_interrupt(int status)
-{
-	unsigned long mask = peekRegisterDWord(INT_MASK);
-
-	if (status) {
-		mask = FIELD_SET(mask, INT_MASK, CHANNEL0_VSYNC, ENABLE);
-		mask = FIELD_SET(mask, INT_MASK, CHANNEL1_VSYNC, ENABLE);
-	} else {
-		mask = FIELD_SET(mask, INT_MASK, CHANNEL0_VSYNC, DISABLE);
-		mask = FIELD_SET(mask, INT_MASK, CHANNEL1_VSYNC, DISABLE);
-	}
-	pokeRegisterDWord(INT_MASK, mask);
-	return 0;
-}
-
-#endif
 
 int hw768_get_hdmi_edid(unsigned char *pEDIDBuffer)
 {

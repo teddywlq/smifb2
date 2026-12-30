@@ -103,34 +103,13 @@ static void smi_cursor_atomic_update(struct drm_plane *plane,
 
 	int x, y;
 	disp_control_t disp_ctrl;
-	int i, ctrl_index = 0, max_enc = 0;	
 	struct smi_device *sdev = plane->dev->dev_private;
 	
 
 	if (!crtc || !fb)
 		return;
 
-
-	if(sdev->specId == SPC_SM750)
-		max_enc = MAX_CRTC;
-	else
-		max_enc = MAX_ENCODER;
-
-	for(i = 0;i < max_enc; i++)
-	{
-		if(crtc == sdev->smi_enc_tab[i]->crtc)
-		{
-			ctrl_index = i;
-			break;
-		}
-	}
-		disp_ctrl = (ctrl_index == CHANNEL1_CTRL)?CHANNEL1_CTRL:CHANNEL0_CTRL;
-
-	if(ctrl_index >= MAX_CRTC)  //calc which path should we use for HDMI.
-	{
-		disp_ctrl = (disp_control_t)smi_calc_hdmi_ctrl(sdev->m_connector);
-	}
-
+	disp_ctrl = drm_crtc_index(crtc);
 
 	if (fb != old_state->fb) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0)
@@ -242,7 +221,6 @@ static void smi_cursor_atomic_disable(struct drm_plane *plane,
 	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(atom_state, plane);
 #endif
 	disp_control_t disp_ctrl;
-	int i, ctrl_index = 0, max_enc = 0;	
 	struct smi_device *sdev = plane->dev->dev_private;	
 	
 	if (!old_state || !old_state->crtc) {
@@ -250,28 +228,8 @@ static void smi_cursor_atomic_disable(struct drm_plane *plane,
 		return;
 	}
 
-	
-	if(sdev->specId == SPC_SM750)
-		max_enc = MAX_CRTC;
-	else
-		max_enc = MAX_ENCODER;
+	disp_ctrl = drm_crtc_index(old_state->crtc);
 
-	for(i = 0;i < max_enc; i++)
-	{
-		if(old_state->crtc == sdev->smi_enc_tab[i]->crtc)
-		{
-			ctrl_index = i;
-			break;
-		}
-	}
-		disp_ctrl = (ctrl_index == CHANNEL1_CTRL)?CHANNEL1_CTRL:CHANNEL0_CTRL;
-
-	if(ctrl_index >= MAX_CRTC)  //calc which path should we use for HDMI.
-	{
-		disp_ctrl = (disp_control_t)smi_calc_hdmi_ctrl(sdev->m_connector);
-	}
-
-	
 	if (sdev->specId == SPC_SM750) {
 		ddk750_enableCursor(disp_ctrl, 0);
 	} else {
@@ -397,7 +355,6 @@ static void smi_primary_plane_atomic_update(struct drm_plane *plane,
 #else
 	struct smi_bo *bo;
 #endif
-	int i, ctrl_index = 0, max_enc = 0;	
 	struct smi_device *sdev = plane->dev->dev_private;
 	ENTER();
 	if (!state->crtc || !state->fb)
@@ -412,28 +369,7 @@ static void smi_primary_plane_atomic_update(struct drm_plane *plane,
 	if (!state->visible)
 		LEAVE();
 
-	
-
-	if(sdev->specId == SPC_SM750)
-		max_enc = MAX_CRTC;
-	else
-		max_enc = MAX_ENCODER;
-
-	for(i = 0;i < max_enc; i++)
-	{
-		if(state->crtc == sdev->smi_enc_tab[i]->crtc)
-		{
-			ctrl_index = i;
-			break;
-		}
-	}
-		disp_ctrl = (ctrl_index == CHANNEL1_CTRL)?CHANNEL1_CTRL:CHANNEL0_CTRL;
-
-	if(ctrl_index >= MAX_CRTC)  //calc which path should we use for HDMI.
-	{
-		disp_ctrl = (disp_control_t)smi_calc_hdmi_ctrl(sdev->m_connector);
-	}
-
+	disp_ctrl = drm_crtc_index(state->crtc);
 
 	x = (state->src_x >> 16);
 	y = (state->src_y >> 16);
@@ -547,21 +483,6 @@ static const uint32_t smi_video_plane_formats[] = {
 	DRM_FORMAT_YUV420, /* planar  YUV 4:2:0 -- FORMAT_YUV420 */
 };
 
-/*
- * smi_video_get_disp_ctrl - map a CRTC to the SM768 display controller channel.
- */
-static int smi_video_get_disp_ctrl(struct smi_device *sdev, struct drm_crtc *crtc)
-{
-	int i;
-	for (i = 0; i < MAX_ENCODER; i++) {
-		if (sdev->smi_enc_tab[i] && crtc == sdev->smi_enc_tab[i]->crtc)
-			break;
-	}
-	if (i >= MAX_CRTC)
-		return smi_calc_hdmi_ctrl(sdev->m_connector);
-	return (i == CHANNEL1_CTRL) ? CHANNEL1_CTRL : CHANNEL0_CTRL;
-}
-
 static int smi_video_atomic_check(struct drm_plane *plane,
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 13, 0)
 					  struct drm_plane_state *state
@@ -619,7 +540,7 @@ static void smi_video_atomic_update(struct drm_plane *plane,
 		return;
 
 	fb       = state->fb;
-	disp_ctrl = smi_video_get_disp_ctrl(sdev, state->crtc);
+	disp_ctrl = drm_crtc_index(state->crtc);
 
 	/* Source size (fixed-point 16.16 -> pixels) */
 	src_w = state->src_w >> 16;
@@ -692,9 +613,9 @@ static void smi_video_atomic_disable(struct drm_plane *plane,
 	struct smi_device *sdev = plane->dev->dev_private;
 	int disp_ctrl;
 
-	if (sdev->specId != SPC_SM768 || !old_state->crtc)
+	if (sdev->specId != SPC_SM768 || !old_state || !old_state->crtc)
 		return;
-	disp_ctrl = smi_video_get_disp_ctrl(sdev, old_state->crtc);
+	disp_ctrl = drm_crtc_index(old_state->crtc);
 	stopVideo(disp_ctrl);
 }
 
